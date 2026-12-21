@@ -202,6 +202,10 @@ public class TestHttp2ActiveStreamCount extends Http2TestBase {
         Http2Protocol http2Protocol = enableTesterHttp2(1);
         // Ensure the requests below exceed the header count limit
         http2Protocol.setMaxHeaderCount(10);
+        // This test checks the active stream count, not overhead protection.
+        // Resets the server sends count as overhead (CVE-2025-48989), so three
+        // of them in a row would close the connection.
+        http2Protocol.setOverheadResetFactor(0);
         Http2UpgradeHandler handler = startAndConnect(1);
 
         // Too many headers. The server resets each stream.
