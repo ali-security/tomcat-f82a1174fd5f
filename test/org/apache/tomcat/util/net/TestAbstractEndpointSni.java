@@ -19,6 +19,8 @@ package org.apache.tomcat.util.net;
 import org.junit.Assert;
 import org.junit.Test;
 
+import org.apache.tomcat.jni.SSLContext;
+
 /**
  * Unit tests for {@link AbstractEndpoint#checkSni(String, String)}, the SNI
  * host name to protocol (HTTP <code>Host</code> header / HTTP/2
@@ -99,6 +101,48 @@ public class TestAbstractEndpointSni {
         // Unless that non default configuration is made the default one
         endpoint.setDefaultSSLHostConfigName("foobar");
         Assert.assertTrue(endpoint.checkSni(null, "foobar"));
+    }
+
+
+    /**
+     * Upper case and trailing dot variants of a host name must resolve to the
+     * same SSLHostConfig as the lower case name (upstream 95f7778248,
+     * 1ac2f02d81 and cb3f4d354c).
+     */
+    @Test
+    public void testHostCaseAndTrailingDotDoNotBypass() {
+        AbstractEndpoint<?> endpoint = createEndpoint(true);
+        addSslHostConfig(endpoint, "localhost");
+        addSslHostConfig(endpoint, "foobar");
+
+        // No SNI, upper case host of a non default config
+        Assert.assertFalse(endpoint.checkSni(null, "FOOBAR"));
+        // No SNI, trailing dot host of a non default config
+        Assert.assertFalse(endpoint.checkSni(null, "foobar."));
+        Assert.assertFalse(endpoint.checkSni(null, "FooBar."));
+        // SNI for another host
+        Assert.assertFalse(endpoint.checkSni("localhost", "FOOBAR."));
+
+        // Matching names in another case or with a trailing dot are allowed
+        Assert.assertTrue(endpoint.checkSni("foobar", "FOOBAR."));
+        Assert.assertTrue(endpoint.checkSni("FOOBAR", "foobar"));
+    }
+
+
+    /**
+     * A mixed case configured host name must be stored in lower case so the
+     * lower case names checkSni() looks up find it.
+     */
+    @Test
+    public void testMixedCaseConfiguredHostDoesNotBypass() {
+        AbstractEndpoint<?> endpoint = createEndpoint(true);
+        addSslHostConfig(endpoint, "localhost");
+        addSslHostConfig(endpoint, "FooBar");
+
+        Assert.assertFalse(endpoint.checkSni(null, "foobar"));
+        Assert.assertFalse(endpoint.checkSni(null, "FooBar"));
+        Assert.assertFalse(endpoint.checkSni("localhost", "FooBar"));
+        Assert.assertTrue(endpoint.checkSni("foobar", "FOOBAR"));
     }
 
 
@@ -186,5 +230,31 @@ public class TestAbstractEndpointSni {
         // Nothing to check on a plain text connector
         Assert.assertTrue(endpoint.checkSni(null, "foobar"));
         Assert.assertTrue(endpoint.checkSni("localhost", "foobar"));
+    }
+
+
+    @Test
+    public void testAprSniCallBackLowerCasesHostName() {
+        // SSLHostConfig keys are stored in lower case, so the SNI value that
+        // OpenSSL passes to the APR connector has to be lower-cased before
+        // the lookup or an upper-case SNI selects the default SSLHostConfig
+        final String[] seen = new String[1];
+        Long ctx = Long.valueOf(Long.MIN_VALUE + 32990);
+        SSLContext.registerDefault(ctx, new SSLContext.SNICallBack() {
+            @Override
+            public long getSslContext(String sniHostName) {
+                seen[0] = sniHostName;
+                return 1;
+            }
+        });
+        try {
+            Assert.assertEquals(1, SSLContext.sniCallBack(ctx.longValue(), "EXAMPLE.Com"));
+            Assert.assertEquals("example.com", seen[0]);
+            // A client that sends no SNI extension gets the default
+            Assert.assertEquals(1, SSLContext.sniCallBack(ctx.longValue(), null));
+            Assert.assertNull(seen[0]);
+        } finally {
+            SSLContext.unregisterDefault(ctx);
+        }
     }
 }
