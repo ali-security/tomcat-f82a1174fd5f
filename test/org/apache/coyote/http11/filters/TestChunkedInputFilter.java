@@ -16,9 +16,15 @@
  */
 package org.apache.coyote.http11.filters;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintWriter;
+import java.net.Socket;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServlet;
@@ -420,6 +426,125 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
             }
             Assert.assertEquals(0, servlet.getCountRead());
             Assert.assertTrue(servlet.getExceptionDuringRead());
+        }
+    }
+
+    @Test
+    public void testTrailerHeaderTooLargeSwallowExceptionNoSmuggling() throws Exception {
+        doTestTrailerHeaderTooLargeNoSmuggling(true);
+    }
+
+    @Test
+    public void testTrailerHeaderTooLargeThrowExceptionNoSmuggling() throws Exception {
+        doTestTrailerHeaderTooLargeNoSmuggling(false);
+    }
+
+    private void doTestTrailerHeaderTooLargeNoSmuggling(boolean swallowException) throws Exception {
+
+        Tomcat tomcat = getTomcatInstance();
+
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(swallowException));
+        ctx.addServletMappingDecoded("/", "servlet");
+        SmuggledServlet smuggled = new SmuggledServlet();
+        Tomcat.addServlet(ctx, "smuggled", smuggled);
+        ctx.addServletMappingDecoded("/smuggled", "smuggled");
+
+        Assert.assertTrue(tomcat.getConnector().setProperty("maxTrailerSize", "10"));
+
+        tomcat.start();
+
+        String smuggledRequest =
+            "GET /smuggled HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF;
+
+        String request =
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x-trailer: " + smuggledRequest;
+
+        try (Socket socket = new Socket("localhost", tomcat.getConnector().getLocalPort())) {
+            socket.setSoTimeout(10000);
+            OutputStream os = socket.getOutputStream();
+            os.write(request.getBytes(StandardCharsets.ISO_8859_1));
+            os.flush();
+
+            InputStream is = socket.getInputStream();
+            ByteArrayOutputStream response = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            try {
+                int read;
+                while ((read = is.read(buf)) > -1) {
+                    response.write(buf, 0, read);
+                }
+            } catch (IOException ioe) {
+                Assert.assertFalse(ioe.toString(), ioe instanceof SocketTimeoutException);
+            }
+
+            String responseText = response.toString("ISO-8859-1");
+            Assert.assertTrue(responseText, responseText.startsWith("HTTP/1.1 400 "));
+            Assert.assertEquals(responseText, responseText.indexOf("HTTP/1.1 "),
+                    responseText.lastIndexOf("HTTP/1.1 "));
+        }
+
+        Assert.assertEquals(0, smuggled.getCount());
+    }
+
+    private static class SmuggledServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        private final AtomicInteger count = new AtomicInteger();
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            count.incrementAndGet();
+            resp.setContentType("text/plain");
+            resp.getWriter().write("SMUGGLED");
+        }
+
+        public int getCount() {
+            return count.get();
+        }
+    }
+
+    private static class SwallowBodyServlet extends HttpServlet {
+        private static final long serialVersionUID = 1L;
+
+        private final boolean swallowException;
+
+        SwallowBodyServlet(boolean swallowException) {
+            this.swallowException = swallowException;
+        }
+
+        @Override
+        protected void doPost(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.setContentType("text/plain");
+            PrintWriter pw = resp.getWriter();
+
+            // Read the body
+            InputStream is = req.getInputStream();
+            try {
+                while (is.read() > -1) {
+                }
+                pw.write("OK");
+            } catch (IOException ioe) {
+                if (!swallowException) {
+                    throw ioe;
+                }
+            }
         }
     }
 
