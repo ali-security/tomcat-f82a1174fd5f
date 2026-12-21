@@ -20,13 +20,23 @@ package org.apache.catalina.filters;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Calendar;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Map.Entry;
 import java.util.StringTokenizer;
 import java.util.TimeZone;
 
+import javax.servlet.Filter;
+import javax.servlet.FilterChain;
+import javax.servlet.FilterConfig;
 import javax.servlet.ServletException;
+import javax.servlet.ServletRequest;
+import javax.servlet.ServletResponse;
 import javax.servlet.http.HttpServlet;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -35,14 +45,23 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import org.apache.catalina.Context;
+import org.apache.catalina.authenticator.BasicAuthenticator;
 import org.apache.catalina.filters.ExpiresFilter.Duration;
 import org.apache.catalina.filters.ExpiresFilter.DurationUnit;
 import org.apache.catalina.filters.ExpiresFilter.ExpiresConfiguration;
 import org.apache.catalina.filters.ExpiresFilter.StartingPoint;
+import org.apache.catalina.startup.TesterMapRealm;
+import org.apache.catalina.startup.TesterServlet;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.tomcat.util.buf.ByteChunk;
+import org.apache.tomcat.util.buf.StringUtils;
+import org.apache.tomcat.util.codec.binary.Base64;
 import org.apache.tomcat.util.descriptor.web.FilterDef;
 import org.apache.tomcat.util.descriptor.web.FilterMap;
+import org.apache.tomcat.util.descriptor.web.LoginConfig;
+import org.apache.tomcat.util.descriptor.web.SecurityCollection;
+import org.apache.tomcat.util.descriptor.web.SecurityConstraint;
 
 public class TestExpiresFilter extends TomcatBaseTest {
     public static final String TEMP_DIR = System.getProperty("java.io.tmpdir");
@@ -366,12 +385,17 @@ public class TestExpiresFilter extends TomcatBaseTest {
 
     protected void validate(HttpServlet servlet, Integer expectedMaxAgeInSeconds)
             throws Exception {
-        validate(servlet, expectedMaxAgeInSeconds, HttpURLConnection.HTTP_OK);
+        validate(servlet, expectedMaxAgeInSeconds, null, HttpURLConnection.HTTP_OK);
     }
 
     protected void validate(HttpServlet servlet,
             Integer expectedMaxAgeInSeconds, int expectedResponseStatusCode)
             throws Exception {
+        validate(servlet, expectedMaxAgeInSeconds, null, expectedResponseStatusCode);
+    }
+
+    protected void validate(HttpServlet servlet, Integer expectedMaxAgeInSeconds, Boolean expectedExpires,
+            int expectedResponseStatusCode) throws Exception {
         // SETUP
 
         Tomcat tomcat = getTomcatInstance();
@@ -428,7 +452,7 @@ public class TestExpiresFilter extends TomcatBaseTest {
 
             Integer actualMaxAgeInSeconds;
 
-            String cacheControlHeader = httpURLConnection.getHeaderField("Cache-Control");
+            String cacheControlHeader = StringUtils.join(httpURLConnection.getHeaderFields().get("Cache-Control"));
             if (cacheControlHeader == null) {
                 actualMaxAgeInSeconds = null;
             } else {
@@ -451,13 +475,29 @@ public class TestExpiresFilter extends TomcatBaseTest {
             }
 
             if (expectedMaxAgeInSeconds == null) {
-                Assert.assertNull("actualMaxAgeInSeconds '" +
-                        actualMaxAgeInSeconds + "' should be null",
-                        actualMaxAgeInSeconds);
+                Assert.assertTrue(
+                        "actualMaxAgeInSeconds [" + actualMaxAgeInSeconds +
+                                "] should be null or 'no-store' should be set",
+                        actualMaxAgeInSeconds == null ||
+                                (cacheControlHeader != null && cacheControlHeader.contains("no-store")));
                 return;
             }
 
             Assert.assertNotNull(actualMaxAgeInSeconds);
+
+            if (expectedExpires != null) {
+                if (expectedExpires.booleanValue()) {
+                    // Expires is expected and should be greater than date
+                    Assert.assertNotNull(httpURLConnection.getHeaderField("Expires"));
+                    String expiresString = httpURLConnection.getHeaderField("Expires");
+                    long expiresDate = httpURLConnection.getHeaderFieldDate("Expires", -1);
+                    Assert.assertTrue(
+                            "Expires header value [" + expiresString + "] does not specify a date in the future",
+                            expiresDate > System.currentTimeMillis());
+                } else {
+                    Assert.assertNull(httpURLConnection.getHeaderField("Expires"));
+                }
+            }
 
             int deltaInSeconds = Math.abs(actualMaxAgeInSeconds.intValue() -
                     expectedMaxAgeInSeconds.intValue());
@@ -479,5 +519,327 @@ public class TestExpiresFilter extends TomcatBaseTest {
         String expected = "500, 503";
 
         Assert.assertEquals(expected, actual);
+    }
+
+
+    /*
+     * Cache-Control set by a previous filter must be retained when the
+     * ExpiresFilter adds max-age.
+     */
+    @Test
+    public void testCacheControlPrivateSetByPreviousFilter() throws Exception {
+        Map<String,List<String>> responseHeaders = doTestCacheControlSetByPreviousFilter("private");
+
+        List<String> directives = getCacheControlDirectives(responseHeaders);
+        Assert.assertTrue(directives.toString(), directives.contains("private"));
+        Integer maxAge = getMaxAge(directives);
+        Assert.assertNotNull(directives.toString(), maxAge);
+        Assert.assertTrue(directives.toString(), Math.abs(maxAge.intValue() - 60) < 3);
+        Assert.assertNotNull(responseHeaders.get("Expires"));
+    }
+
+
+    /*
+     * Cache-Control no-store set by a previous filter must be retained when the
+     * ExpiresFilter adds caching headers.
+     */
+    @Test
+    public void testCacheControlNoStoreSetByPreviousFilter() throws Exception {
+        Map<String,List<String>> responseHeaders = doTestCacheControlSetByPreviousFilter("no-store");
+
+        List<String> directives = getCacheControlDirectives(responseHeaders);
+        Assert.assertTrue(directives.toString(), directives.contains("no-store"));
+        Assert.assertEquals(directives.toString(), 1, Collections.frequency(directives, "no-store"));
+    }
+
+
+    /*
+     * Cache-Control max-age set by a previous filter must be retained and must
+     * prevent the ExpiresFilter adding caching headers.
+     */
+    @Test
+    public void testCacheControlMaxAgeSetByPreviousFilter() throws Exception {
+        Map<String,List<String>> responseHeaders = doTestCacheControlSetByPreviousFilter("max-age=600");
+
+        List<String> directives = getCacheControlDirectives(responseHeaders);
+        Assert.assertEquals(directives.toString(), Integer.valueOf(600), getMaxAge(directives));
+        Assert.assertNull(responseHeaders.get("Expires"));
+    }
+
+
+    /*
+     * Cache-Control set by a previous filter must be retained when the
+     * application adds further Cache-Control headers and the ExpiresFilter
+     * adds max-age.
+     */
+    @Test
+    public void testCacheControlSetByPreviousFilterAndApplication() throws Exception {
+        HttpServlet servlet = new HttpServlet() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                response.setContentType("image/jpeg");
+                response.addHeader("Cache-Control", "no-transform");
+                response.getWriter().print("Hello world");
+            }
+        };
+        Map<String,List<String>> responseHeaders = doTestCacheControlSetByPreviousFilter("private", servlet);
+
+        List<String> directives = getCacheControlDirectives(responseHeaders);
+        Assert.assertTrue(directives.toString(), directives.contains("private"));
+        Assert.assertTrue(directives.toString(), directives.contains("no-transform"));
+        Assert.assertEquals(directives.toString(), 1, Collections.frequency(directives, "private"));
+        Integer maxAge = getMaxAge(directives);
+        Assert.assertNotNull(directives.toString(), maxAge);
+        Assert.assertTrue(directives.toString(), Math.abs(maxAge.intValue() - 60) < 3);
+    }
+
+
+    /*
+     * Cache-Control set by the authenticator for a protected resource must be
+     * retained by the ExpiresFilter.
+     *
+     * Note: In this version the authenticator always sets an Expires header
+     * along with Cache-Control for protected resources so the ExpiresFilter
+     * does not add max-age. The Cache-Control set by the authenticator must
+     * still be present, exactly once.
+     */
+    @Test
+    public void testCacheControlSetByAuthenticator() throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context ctxt = tomcat.addContext("", TEMP_DIR);
+
+        Tomcat.addServlet(ctxt, "TesterServlet", new TesterServlet());
+        ctxt.addServletMappingDecoded("/protected", "TesterServlet");
+        SecurityCollection collection = new SecurityCollection();
+        collection.addPattern("/protected");
+        SecurityConstraint sc = new SecurityConstraint();
+        sc.addAuthRole("role");
+        sc.addCollection(collection);
+        ctxt.addConstraint(sc);
+
+        TesterMapRealm realm = new TesterMapRealm();
+        realm.addUser("user", "pwd");
+        realm.addUserRole("user", "role");
+        ctxt.setRealm(realm);
+
+        LoginConfig lc = new LoginConfig();
+        lc.setAuthMethod(HttpServletRequest.BASIC_AUTH);
+        ctxt.setLoginConfig(lc);
+        ctxt.getPipeline().addValve(new BasicAuthenticator());
+
+        addExpiresFilter(ctxt);
+
+        tomcat.start();
+
+        Map<String,List<String>> requestHeaders = new HashMap<>();
+        List<String> authorization = new ArrayList<>();
+        authorization.add("Basic " + Base64.encodeBase64String(
+                "user:pwd".getBytes(StandardCharsets.ISO_8859_1)));
+        requestHeaders.put("Authorization", authorization);
+        Map<String,List<String>> responseHeaders = new HashMap<>();
+        ByteChunk bc = new ByteChunk();
+
+        int rc = getUrl("http://localhost:" + getPort() + "/protected", bc, requestHeaders,
+                responseHeaders);
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+        Assert.assertEquals("OK", bc.toString());
+
+        List<String> directives = getCacheControlDirectives(responseHeaders);
+        Assert.assertTrue(directives.toString(), directives.contains("private"));
+        Assert.assertEquals(directives.toString(), 1, Collections.frequency(directives, "private"));
+        Assert.assertNotNull(responseHeaders.get("Expires"));
+    }
+
+
+    private Map<String,List<String>> doTestCacheControlSetByPreviousFilter(String cacheControl)
+            throws Exception {
+        HttpServlet servlet = new HttpServlet() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                response.setContentType("image/jpeg");
+                response.getWriter().print("Hello world");
+            }
+        };
+        return doTestCacheControlSetByPreviousFilter(cacheControl, servlet);
+    }
+
+
+    private Map<String,List<String>> doTestCacheControlSetByPreviousFilter(String cacheControl,
+            HttpServlet servlet) throws Exception {
+        Tomcat tomcat = getTomcatInstance();
+        Context root = tomcat.addContext("", TEMP_DIR);
+
+        // Filter that sets Cache-Control before the ExpiresFilter is called
+        FilterDef cacheControlFilterDef = new FilterDef();
+        cacheControlFilterDef.setFilter(new CacheControlFilter(cacheControl));
+        cacheControlFilterDef.setFilterClass(CacheControlFilter.class.getName());
+        cacheControlFilterDef.setFilterName(CacheControlFilter.class.getName());
+        root.addFilterDef(cacheControlFilterDef);
+
+        FilterMap cacheControlFilterMap = new FilterMap();
+        cacheControlFilterMap.setFilterName(CacheControlFilter.class.getName());
+        cacheControlFilterMap.addURLPatternDecoded("*");
+        root.addFilterMap(cacheControlFilterMap);
+
+        addExpiresFilter(root);
+
+        Tomcat.addServlet(root, servlet.getClass().getName(), servlet);
+        root.addServletMappingDecoded("/test", servlet.getClass().getName());
+
+        tomcat.start();
+
+        ByteChunk bc = new ByteChunk();
+        // HashMap since the status line is returned with a null key
+        Map<String,List<String>> responseHeaders = new HashMap<>();
+        int rc = getUrl("http://localhost:" + getPort() + "/test", bc, responseHeaders);
+
+        Assert.assertEquals(HttpServletResponse.SC_OK, rc);
+
+        return responseHeaders;
+    }
+
+
+    private void addExpiresFilter(Context ctxt) {
+        FilterDef filterDef = new FilterDef();
+        filterDef.addInitParameter("ExpiresDefault", "access plus 1 minute");
+
+        filterDef.setFilterClass(ExpiresFilter.class.getName());
+        filterDef.setFilterName(ExpiresFilter.class.getName());
+
+        ctxt.addFilterDef(filterDef);
+
+        FilterMap filterMap = new FilterMap();
+        filterMap.setFilterName(ExpiresFilter.class.getName());
+        filterMap.addURLPatternDecoded("*");
+        ctxt.addFilterMap(filterMap);
+    }
+
+
+    private static List<String> getCacheControlDirectives(Map<String,List<String>> responseHeaders) {
+        List<String> directives = new ArrayList<>();
+        List<String> cacheControlHeaders = responseHeaders.get("Cache-Control");
+        if (cacheControlHeaders != null) {
+            for (String cacheControlHeader : cacheControlHeaders) {
+                StringTokenizer cacheControlTokenizer = new StringTokenizer(cacheControlHeader, ",");
+                while (cacheControlTokenizer.hasMoreTokens()) {
+                    directives.add(cacheControlTokenizer.nextToken().trim());
+                }
+            }
+        }
+        return directives;
+    }
+
+
+    private static Integer getMaxAge(List<String> directives) {
+        for (String directive : directives) {
+            StringTokenizer cacheDirectiveTokenizer = new StringTokenizer(directive, "=");
+            if (cacheDirectiveTokenizer.countTokens() == 2) {
+                String key = cacheDirectiveTokenizer.nextToken().trim();
+                String value = cacheDirectiveTokenizer.nextToken().trim();
+                if (key.equalsIgnoreCase("max-age")) {
+                    return Integer.valueOf(value);
+                }
+            }
+        }
+        return null;
+    }
+
+
+    public static class CacheControlFilter implements Filter {
+
+        private final String cacheControl;
+
+        public CacheControlFilter(String cacheControl) {
+            this.cacheControl = cacheControl;
+        }
+
+        @Override
+        public void init(FilterConfig filterConfig) throws ServletException {
+            // NO-OP
+        }
+
+        @Override
+        public void destroy() {
+            // NO-OP
+        }
+
+        @Override
+        public void doFilter(ServletRequest request, ServletResponse response, FilterChain chain)
+                throws IOException, ServletException {
+            ((HttpServletResponse) response).setHeader("Cache-Control", cacheControl);
+            chain.doFilter(request, response);
+        }
+    }
+
+
+    @Test
+    public void testBug69439CacheControlDirectiveConflict() throws Exception {
+        HttpServlet servlet = new HttpServlet() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                response.setContentType("image/jpeg");
+                response.addHeader("Cache-Control", "public");
+                response.addHeader("Cache-Control", "no-store");
+                response.addHeader("Cache-Control", "max-age=300");
+                response.getWriter().print("Hello world");
+            }
+        };
+        // rfc9111 - 4.2.1 - If directives conflict (e.g., both max-age and no-cache are present), the most restrictive
+        // directive should be honored.
+        // final effective Cache-Control: no-store
+        // skip ExpiresFilter
+        validate(servlet, null, Boolean.FALSE, HttpServletResponse.SC_OK);
+    }
+
+
+    @Test
+    public void testBug69439CacheControlMaxAgePredefined() throws Exception {
+        HttpServlet servlet = new HttpServlet() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                response.setContentType("image/jpeg");
+                response.addHeader("Cache-Control", "public");
+                response.addHeader("Cache-Control", "max-age=600");
+                response.getWriter().print("Hello world");
+            }
+        };
+        // rfc9111 - 4.2.1 - If directives conflict (e.g., both max-age and no-cache are present), the most restrictive
+        // directive should be honored.
+        // final effective Cache-Control: public, max-age=600
+        // skip ExpiresFilter
+        validate(servlet, Integer.valueOf(600), Boolean.FALSE, HttpServletResponse.SC_OK);
+    }
+
+
+    @Test
+    public void testBug69439CacheControlUndefined() throws Exception {
+        HttpServlet servlet = new HttpServlet() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected void service(HttpServletRequest request, HttpServletResponse response)
+                    throws ServletException, IOException {
+                response.setContentType("image/jpeg");
+                response.getWriter().print("Hello world");
+            }
+        };
+        // rfc9111 - 4.2.1 - If directives conflict (e.g., both max-age and no-cache are present), the most restrictive
+        // directive should be honored.
+        // final effective Cache-Control: public, max-age=600
+        // apply ExpiresFilter
+        validate(servlet, Integer.valueOf(60), Boolean.TRUE, HttpServletResponse.SC_OK);
     }
 }
