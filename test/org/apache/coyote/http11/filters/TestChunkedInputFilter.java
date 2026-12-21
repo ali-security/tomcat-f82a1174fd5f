@@ -38,6 +38,7 @@ import org.apache.catalina.Context;
 import org.apache.catalina.startup.SimpleHttpClient;
 import org.apache.catalina.startup.Tomcat;
 import org.apache.catalina.startup.TomcatBaseTest;
+import org.apache.tomcat.util.http.parser.HttpParser;
 
 public class TestChunkedInputFilter extends TomcatBaseTest {
 
@@ -429,6 +430,245 @@ public class TestChunkedInputFilter extends TomcatBaseTest {
         }
     }
 
+    @Test
+    public void testTrailerHeaderNameNotTokenThrowException() throws Exception {
+        doTestTrailerHeaderNameNotToken(false);
+    }
+
+    @Test
+    public void testTrailerHeaderNameNotTokenSwallowException() throws Exception {
+        doTestTrailerHeaderNameNotToken(true);
+    }
+
+    private void doTestTrailerHeaderNameNotToken(boolean swallowException) throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(swallowException));
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        String[] request = new String[]{
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x@trailer: Test" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client = new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+        // Expected to fail because of invalid trailer header name
+        Assert.assertTrue(client.getResponseLine(), client.isResponse400());
+    }
+
+    @Test
+    public void testTrailerHeaderNameNotTokenSwallowExceptionClosesConnection() throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(true));
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        // No "Connection: close" so the connection would be kept alive (and
+        // further data on it processed) if the swallowed read error was ignored
+        String[] request = new String[]{
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x@trailer: Test" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client = new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+        // The application swallowed the read error but the container must
+        // still report the error and close the connection
+        Assert.assertTrue(client.getResponseLine(), client.isResponse400());
+        Assert.assertTrue(client.getResponseHeaders().toString(),
+                client.getResponseHeaders().contains("Connection: close"));
+    }
+
+    @Test
+    public void testTrailerHeaderValueControlCharThrowException() throws Exception {
+        doTestTrailerHeaderValueControlChar(false);
+    }
+
+    @Test
+    public void testTrailerHeaderValueControlCharSwallowException() throws Exception {
+        doTestTrailerHeaderValueControlChar(true);
+    }
+
+    private void doTestTrailerHeaderValueControlChar(boolean swallowException) throws Exception {
+
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        Tomcat.addServlet(ctx, "servlet", new SwallowBodyServlet(swallowException));
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        String[] request = new String[]{
+            "POST / HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: localhost" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" + SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            "x-trailer: Te\u0001st" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client = new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+        // Expected to fail because of the control character in the trailer header value
+        Assert.assertTrue(client.getResponseLine(), client.isResponse400());
+    }
+
+
+    /*
+     * CVE-2023-45648. Request smuggling: as trailer field names were not
+     * validated, CR and LF were accepted as part of the name. A trailer line
+     * without a colon therefore caused Tomcat to consume the end of the
+     * trailer section and the following (smuggled) request as part of a single
+     * trailer field name. A reverse proxy treats the blank line as the end of
+     * the first request and forwards the second request separately so the two
+     * have a different view of where the requests start and end. The CR in the
+     * trailer field name must now be rejected.
+     */
+    @Test
+    public void testTrailerHeaderNameNoColonSmuggledRequest() throws Exception {
+        Assert.assertFalse(HttpParser.isToken('\r'));
+        Assert.assertFalse(HttpParser.isToken('\n'));
+
+        doTestTrailerHeader("x-trailer1" + SimpleHttpClient.CRLF +
+                SimpleHttpClient.CRLF +
+                "GET /smuggled HTTP/1.1" + SimpleHttpClient.CRLF +
+                "Host: any" + SimpleHttpClient.CRLF, false, null);
+    }
+
+
+    /*
+     * CVE-2023-45648. Trailer field values were not validated so control
+     * characters were accepted as part of the value. NUL must now be rejected.
+     */
+    @Test
+    public void testTrailerHeaderValueNul() throws Exception {
+        Assert.assertTrue(HttpParser.isControl(0));
+
+        doTestTrailerHeader("x-trailer1: Test" + (char) 0 + "Value1" +
+                SimpleHttpClient.CRLF, false, null);
+    }
+
+
+    /*
+     * HT is the one control character that remains valid in a trailer field
+     * value.
+     */
+    @Test
+    public void testTrailerHeaderValueHT() throws Exception {
+        doTestTrailerHeader("x-trailer1: Test\tValue1" + SimpleHttpClient.CRLF,
+                true, "nullnull7Test\tValue1null");
+    }
+
+
+    private void doTestTrailerHeader(String trailer, boolean expectPass,
+            String expectedBody) throws Exception {
+        // Setup Tomcat instance
+        Tomcat tomcat = getTomcatInstance();
+
+        // No file system docBase required
+        Context ctx = tomcat.addContext("", null);
+
+        // Configure allowed trailer headers
+        tomcat.getConnector().setProperty("allowedTrailerHeaders", "X-Trailer1,X-Trailer2");
+
+        EchoHeaderServlet servlet = new EchoHeaderServlet(expectPass);
+        Tomcat.addServlet(ctx, "servlet", servlet);
+        ctx.addServletMappingDecoded("/", "servlet");
+
+        tomcat.start();
+
+        String[] request = new String[] {
+            "POST /echo-params.jsp HTTP/1.1" + SimpleHttpClient.CRLF +
+            "Host: any" + SimpleHttpClient.CRLF +
+            "Transfer-encoding: chunked" + SimpleHttpClient.CRLF +
+            "Content-Type: application/x-www-form-urlencoded" +
+                    SimpleHttpClient.CRLF +
+            "Connection: close" + SimpleHttpClient.CRLF +
+            SimpleHttpClient.CRLF +
+            "3" + SimpleHttpClient.CRLF +
+            "a=0" + SimpleHttpClient.CRLF +
+            "4" + SimpleHttpClient.CRLF +
+            "&b=1" + SimpleHttpClient.CRLF +
+            "0" + SimpleHttpClient.CRLF +
+            trailer +
+            SimpleHttpClient.CRLF };
+
+        TrailerClient client =
+                new TrailerClient(tomcat.getConnector().getLocalPort());
+        client.setRequest(request);
+
+        client.connect();
+        client.processRequest();
+
+        if (expectPass) {
+            Assert.assertTrue(client.getResponseLine(), client.isResponse200());
+            Assert.assertEquals(expectedBody, client.getResponseBody());
+            Assert.assertFalse(servlet.getExceptionDuringRead());
+        } else {
+            Assert.assertTrue(client.getResponseLine(), client.isResponse500());
+            Assert.assertTrue(servlet.getExceptionDuringRead());
+        }
+    }
+
+    /*
+     * A trailer header that exceeds maxTrailerSize triggers an IOException
+     * that the application swallows. Tomcat must still treat the request as
+     * failed and close the connection rather than parse the remainder of the
+     * oversized trailer as a new (smuggled) request.
+     */
     @Test
     public void testTrailerHeaderTooLargeSwallowExceptionNoSmuggling() throws Exception {
         doTestTrailerHeaderTooLargeNoSmuggling(true);
