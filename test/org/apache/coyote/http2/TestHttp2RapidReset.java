@@ -39,6 +39,8 @@ public class TestHttp2RapidReset extends Http2TestBase {
 
     private static final int ATTACK_STREAM_COUNT = 50;
 
+    private static final int EMPTY_DATA_FRAMES_PER_STREAM = 5;
+
     private static final byte[] PING_PAYLOAD = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
 
 
@@ -77,6 +79,33 @@ public class TestHttp2RapidReset extends Http2TestBase {
         } catch (IOException ioe) {
             // Expected once the server has closed the connection
         }
+
+        assertConnectionClosedForOverhead();
+    }
+
+
+    /*
+     * Empty DATA frames must not offset the overhead of the RST_STREAM frames.
+     * Each non-final DATA frame smaller than overheadDataThreshold increases
+     * the overhead count.
+     */
+    @Test
+    public void testRapidResetWithEmptyDataFrames() throws Exception {
+        http2Connect();
+
+        ByteArrayOutputStream attack = new ByteArrayOutputStream();
+        for (int i = 0; i < ATTACK_STREAM_COUNT; i++) {
+            int streamId = 3 + (2 * i);
+            appendPostHeaders(attack, streamId);
+            for (int j = 0; j < EMPTY_DATA_FRAMES_PER_STREAM; j++) {
+                attack.write(buildEmptyDataFrame(streamId));
+            }
+            attack.write(buildRstFrame(streamId, Http2Error.CANCEL.getCode()));
+        }
+        attack.write(buildPingFrame(PING_PAYLOAD));
+
+        os.write(attack.toByteArray());
+        os.flush();
 
         assertConnectionClosedForOverhead();
     }
@@ -204,6 +233,24 @@ public class TestHttp2RapidReset extends Http2TestBase {
         buildSimpleGetRequest(frameHeader, headersPayload, null, streamId);
         target.write(frameHeader);
         target.write(headersPayload.array(), headersPayload.arrayOffset(), headersPayload.limit());
+    }
+
+
+    private void appendPostHeaders(ByteArrayOutputStream target, int streamId) throws IOException {
+        byte[] headersFrameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        buildPostRequest(headersFrameHeader, headersPayload, false, new byte[9], ByteBuffer.allocate(0),
+                null, streamId);
+        target.write(headersFrameHeader);
+        target.write(headersPayload.array(), headersPayload.arrayOffset(), headersPayload.limit());
+    }
+
+
+    private static byte[] buildEmptyDataFrame(int streamId) {
+        byte[] dataFrame = new byte[9];
+        // length is zero, type DATA is zero, no flags (not end of stream)
+        ByteUtil.set31Bits(dataFrame, 5, streamId);
+        return dataFrame;
     }
 
 
